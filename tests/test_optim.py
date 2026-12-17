@@ -886,3 +886,33 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize("optim_cls", [bnb.optim.AdEMAMix8bit, bnb.optim.PagedAdEMAMix8bit], ids=id_formatter("opt"))
+@pytest.mark.parametrize("numel", [5000, 9408], ids=id_formatter("numel"))
+@pytest.mark.parametrize("device", get_available_devices())
+@pytest.mark.skipif(not get_available_devices(), reason="No device")
+def test_ademamix8bit_numel_not_multiple_of_blocksize(optim_cls, numel, device):
+    """The slow-EMA absmax lives in the second row of absmax1, which starts at ceil(numel / blocksize)."""
+    assert numel % 256 != 0 and numel >= 4096
+
+    torch.manual_seed(0)
+    p_ref = torch.nn.Parameter(torch.randn(numel, device=device) * 0.5)
+    p_bnb = torch.nn.Parameter(p_ref.detach().clone())
+    p0 = p_ref.detach().clone()
+    opt_ref = bnb.optim.ademamix._ReferenceAdEMAMix([p_ref], weight_decay=0.0)
+    opt_bnb = optim_cls([p_bnb], weight_decay=0.0)
+
+    for _ in range(50):
+        grad = torch.randn(numel, device=device) * 0.01
+        p_ref.grad = grad.clone()
+        p_bnb.grad = grad.clone()
+        opt_ref.step()
+        opt_bnb.step()
+
+    # The error of the 8-bit update has to stay small relative to the total change in every block, including the
+    # first one (clobbered by the last block's scale) and the last partial one.
+    scale = (p_ref.detach() - p0).abs().max()
+    err = (p_bnb.detach() - p_ref.detach()).abs()
+    assert err[:256].max().item() < 0.1 * scale.item()
+    assert err[numel - numel % 256 :].max().item() < 0.1 * scale.item()

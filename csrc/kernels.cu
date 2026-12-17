@@ -911,6 +911,8 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStatic8bit2StateBlockwise(
 
     // const int n_full = n + (n%BLOCK_SIZE);
     const int n_full = gridDim.x * BLOCK_SIZE;
+    // The absmax of the third state is stored after the ceil(n / BLOCK_SIZE) entries of the first state.
+    const int n_blocks = (n + BLOCK_SIZE - 1) / BLOCK_SIZE;
     const int base_idx = (blockIdx.x * BLOCK_SIZE);
     int valid_items = 0;
     float g_val = 0.0f;
@@ -1018,7 +1020,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStatic8bit2StateBlockwise(
 
                 if (OPTIMIZER == ADEMAMIX) {
                     // The absmax for the third state is appended to absmax1
-                    s3_vals[j] = smem_quantiles1[lane_id][c3s[j]] * absmax1[(n + i) / BLOCK_SIZE];
+                    s3_vals[j] = smem_quantiles1[lane_id][c3s[j]] * absmax1[n_blocks + i / BLOCK_SIZE];
                     s3_vals[j] = (s3_vals[j] * beta3) + (((1.0f - beta3) * g_val));
                 }
             } else {
@@ -1062,7 +1064,7 @@ __launch_bounds__(256, 3) __global__ void kOptimizerStatic8bit2StateBlockwise(
             absmax2[i / BLOCK_SIZE] = new_local_abs_max2;
 
             if (OPTIMIZER == ADEMAMIX) {
-                absmax1[(n + i) / BLOCK_SIZE] = new_local_abs_max3;
+                absmax1[n_blocks + i / BLOCK_SIZE] = new_local_abs_max3;
             }
         } else {
             new_local_abs_max1 = smem_exchange1[0];
