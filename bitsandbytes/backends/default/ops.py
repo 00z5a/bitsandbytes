@@ -240,8 +240,7 @@ def _packed_as_storage(packed: torch.Tensor, quant_storage: torch.dtype) -> torc
     return packed.unsqueeze(1)
 
 
-@register_kernel("bitsandbytes::quantize_4bit", "default")
-def _(
+def _quantize_4bit_impl(
     A: torch.Tensor, blocksize: int, quant_type: str, quant_storage: torch.dtype
 ) -> tuple[torch.Tensor, torch.Tensor]:
     bounds, order = _get_4bit_quantize_bounds(quant_type, A.device)
@@ -264,6 +263,9 @@ def _(
         q = order[q]
     q8 = q.to(torch.uint8)
     return _packed_as_storage((q8[::2] << 4) | q8[1::2], quant_storage), absmax
+
+
+register_kernel("bitsandbytes::quantize_4bit", "default")(_quantize_4bit_impl)
 
 
 @_try_torch_compile(dynamic=False)

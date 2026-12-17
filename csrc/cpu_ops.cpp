@@ -675,6 +675,149 @@ void quantize_cpu_fp16(float* code, fp16_t* A, float* absmax, unsigned char* out
     quantize_cpu_impl<fp16_t>(code, A, absmax, out, blocksize, n);
 }
 
+// The 4-bit kernel must give the same bytes as the PyTorch default kernel: keep IEEE division and NaN comparisons
+// even though MSVC builds use /fp:fast.
+#if defined(_MSC_VER)
+#pragma float_control(precise, on, push)
+#endif
+
+template <typename T> static inline void load_as_float(const T* src, float* dst, long long n) {
+    long long i = 0;
+    if constexpr (std::is_same<T, fp16_t>::value) {
+#if defined(_M_ARM64) || defined(__aarch64__)
+        for (; i + 4 <= n; i += 4)
+            vst1q_f32(dst + i, neon_fp16x4_to_f32(src + i));
+#endif
+    }
+    for (; i < n; ++i) {
+        if constexpr (std::is_same<T, float>::value)
+            dst[i] = src[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            dst[i] = bf16_to_float(src[i].v);
+        else
+            dst[i] = fp16_to_float(src[i].v);
+    }
+}
+
+// Bit casts usable in this target region: glibc's fortified memcpy is always_inline with the global target
+// options, so GCC refuses to inline it here; __builtin_memcpy has no such wrapper.
+static inline int32_t float_bits(float f) {
+    int32_t b;
+#if defined(__GNUC__)
+    __builtin_memcpy(&b, &f, sizeof(b));
+#else
+    std::memcpy(&b, &f, sizeof(b));
+#endif
+    return b;
+}
+
+static inline float bits_to_float(int32_t b) {
+    float f;
+#if defined(__GNUC__)
+    __builtin_memcpy(&f, &b, sizeof(f));
+#else
+    std::memcpy(&f, &b, sizeof(f));
+#endif
+    return f;
+}
+
+// Largest blocksize accepted by quantize_4bit; one block is converted to float on the stack.
+static constexpr long long kQuant4bitMaxBlock = 4096;
+
+// bounds: the 15 midpoints between consecutive codebook values, ascending.
+// order: the 4-bit code of each of the 16 intervals they delimit.
+template <typename T>
+void quantize_4bit_cpu_impl(
+    const float* bounds, const unsigned char* order, const T* A, float* absmax, unsigned char* out, long long blocksize,
+    long long n
+) {
+    // An odd blocksize would make two blocks write to the same byte.
+    if (blocksize <= 0 || blocksize > kQuant4bitMaxBlock || blocksize % 2 != 0 || n <= 0)
+        return;
+
+    float b[15];
+    for (int k = 0; k < 15; ++k)
+        b[k] = bounds[k];
+
+    const long long num_blocks = (n + blocksize - 1) / blocksize;
+
+    BNB_OMP_PARALLEL_FOR
+    for (long long blk = 0; blk < num_blocks; ++blk) {
+        const long long block_start = blk * blocksize;
+        const long long len = std::min(blocksize, n - block_start);
+        // One extra value to pad the last byte when n is odd.
+        alignas(64) float vals[kQuant4bitMaxBlock + 1];
+        alignas(64) unsigned char idx[kQuant4bitMaxBlock + 1];
+
+        load_as_float(A + block_start, vals, len);
+
+        // Compare the magnitudes as integers: same order as the floats, and a NaN in the block propagates to absmax.
+        int32_t absmax_bits = 0;
+#pragma omp simd reduction(max : absmax_bits)
+        for (long long i = 0; i < len; ++i)
+            absmax_bits = std::max(absmax_bits, float_bits(vals[i]) & 0x7FFFFFFF);
+        const float absmax_block = bits_to_float(absmax_bits);
+        const float scale = absmax_block < 1e-38f ? 1e-38f : absmax_block;
+        const float inv_scale = 1.0f / scale;
+        // Like the default kernel: full blocks multiply by the inverse and store the unclamped absmax, the partial
+        // last block divides and stores the clamped one. Rounding differs between the two for ties on a bound.
+        const bool partial = len < blocksize;
+        absmax[blk] = partial ? scale : absmax_block;
+
+        if (partial) {
+            for (long long i = 0; i < len; ++i)
+                vals[i] /= scale;
+        } else {
+#pragma omp simd
+            for (long long i = 0; i < len; ++i)
+                vals[i] *= inv_scale;
+        }
+        // The default kernel pads after scaling, so the padding value is 0 even when the block holds a NaN.
+        long long padded = len;
+        if (padded % 2 != 0)
+            vals[padded++] = 0.0f;
+
+        // Bucket index = number of bounds below the value; NaN compares false everywhere and lands in the last bucket.
+#pragma omp simd
+        for (long long i = 0; i < padded; ++i) {
+            const float v = vals[i];
+            int c = 0;
+            for (int k = 0; k < 15; ++k)
+                c += !(v <= b[k]);
+            idx[i] = static_cast<unsigned char>(c);
+        }
+
+        unsigned char* out_block = out + block_start / 2;
+        for (long long i = 0; i < padded; i += 2)
+            out_block[i / 2] = static_cast<unsigned char>((order[idx[i]] << 4) | order[idx[i + 1]]);
+    }
+}
+
+void quantize_4bit_cpu(
+    const float* bounds, const unsigned char* order, const float* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu_impl<float>(bounds, order, A, absmax, out, blocksize, n);
+}
+
+void quantize_4bit_cpu_bf16(
+    const float* bounds, const unsigned char* order, const bf16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu_impl<bf16_t>(bounds, order, A, absmax, out, blocksize, n);
+}
+
+void quantize_4bit_cpu_fp16(
+    const float* bounds, const unsigned char* order, const fp16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu_impl<fp16_t>(bounds, order, A, absmax, out, blocksize, n);
+}
+
+#if defined(_MSC_VER)
+#pragma float_control(pop)
+#endif
+
 #if defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
 #pragma GCC pop_options
 #endif

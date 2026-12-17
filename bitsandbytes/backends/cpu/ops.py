@@ -131,6 +131,61 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
 
         return out
 
+    # Without OpenMP the native kernel would run on one thread while the default kernel uses all of torch's
+    # threads, so it is only registered when it can run in parallel (macOS wheels are built without OpenMP).
+    # Look the symbol up on the ctypes handle: BNBNativeLibrary returns a raising stub for missing symbols.
+    _has_openmp_fn = getattr(lib._lib, "has_openmp_cpu", None)
+    _has_openmp = _has_openmp_fn is not None and bool(_has_openmp_fn())
+
+    if _has_openmp:
+
+        @register_kernel("bitsandbytes::quantize_4bit", "cpu")
+        def _(
+            A: torch.Tensor, blocksize: int, quant_type: str, quant_storage: torch.dtype
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            from ..default.ops import _get_4bit_quantize_bounds, _packed_as_storage, _quantize_4bit_impl
+
+            torch._check(
+                blocksize in (32, 64, 128, 256, 512, 1024, 2048, 4096), lambda: f"invalid blocksize {blocksize}"
+            )
+            torch._check(
+                quant_type in ("nf4", "fp4"), lambda: f"quant_type must be 'nf4' or 'fp4', got {quant_type!r}"
+            )
+
+            bounds, order = _get_4bit_quantize_bounds(quant_type, A.device)
+            # The code table is built in torch's default dtype. The kernel compares in float32, which only gives
+            # the same buckets as the default kernel when the bounds are float32 too.
+            if bounds.dtype != torch.float32:
+                return _quantize_4bit_impl(A, blocksize, quant_type, quant_storage)
+            bounds = bounds.contiguous()
+            order = order.to(torch.uint8)
+
+            if A.dtype not in (torch.float32, torch.bfloat16, torch.float16):
+                A = A.float()
+            A = A.contiguous()
+            n = A.numel()
+            absmax = torch.empty((-(n // -blocksize),), device=A.device, dtype=torch.float32)
+            packed = torch.empty((-(n // -2),), device=A.device, dtype=torch.uint8)
+
+            if A.dtype == torch.float32:
+                quantize_fn = lib.cquantize_blockwise_cpu_4bit_fp32
+            elif A.dtype == torch.bfloat16:
+                quantize_fn = lib.cquantize_blockwise_cpu_4bit_bf16
+            else:
+                quantize_fn = lib.cquantize_blockwise_cpu_4bit_fp16
+
+            quantize_fn(
+                get_ptr(bounds),
+                get_ptr(order),
+                get_ptr(A),
+                get_ptr(absmax),
+                get_ptr(packed),
+                ct.c_longlong(blocksize),
+                ct.c_longlong(n),
+            )
+
+            return _packed_as_storage(packed, quant_storage), absmax
+
     @register_kernel("bitsandbytes::dequantize_4bit", "cpu")
     def _(
         A: torch.Tensor,

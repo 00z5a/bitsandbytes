@@ -185,6 +185,70 @@ class Test4bitBlockwiseQuantOps:
         # Verify output is finite (no NaN/Inf)
         assert torch.isfinite(out).all(), "Dequantized output contains NaN or Inf"
 
+    @pytest.mark.parametrize(
+        "dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64], ids=id_formatter("dtype")
+    )
+    @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.float32], ids=id_formatter("storage_dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    @pytest.mark.parametrize("blocksize", [32, 64, 256])
+    def test_quantize_4bit_cpu_matches_default(self, dtype, storage_dtype, quant_type, blocksize):
+        """The native CPU kernel must produce the same bytes as the device-agnostic PyTorch kernel."""
+        from bitsandbytes.backends.default.ops import _quantize_4bit_impl
+
+        op = torch.ops.bitsandbytes.quantize_4bit.default
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), "CPU"):
+            pytest.skip("No native CPU kernel (library not loaded or built without OpenMP)")
+
+        # 33 full blocks plus an odd-sized partial one.
+        A = torch.randn(33 * blocksize + 7, dtype=dtype)
+        A[blocksize : 2 * blocksize] = 0
+        A[2 * blocksize + 3] = float("nan")
+        A[3 * blocksize + 5] = float("inf")
+        # In the partial block, -0.0299072265625 / 0.05126953125 is exactly -7/12, the FP4 bound between -1/2 and -2/3.
+        A[-7:] = torch.tensor([-0.0299072265625, 0.05126953125, 0.01, -0.02, 0.0, 0.03, -0.04], dtype=dtype)
+
+        out, absmax = op(A, blocksize, quant_type, storage_dtype)
+        ref_out, ref_absmax = _quantize_4bit_impl(A, blocksize, quant_type, storage_dtype)
+
+        assert out.shape == ref_out.shape
+        assert torch.equal(out.view(torch.uint8), ref_out.view(torch.uint8))
+        torch.testing.assert_close(absmax, ref_absmax, rtol=0, atol=0, equal_nan=True)
+
+        # A NaN in the odd-sized last block: the padding nibble must still be the code for 0.
+        A[-1] = float("nan")
+        out, absmax = op(A, blocksize, quant_type, storage_dtype)
+        ref_out, ref_absmax = _quantize_4bit_impl(A, blocksize, quant_type, storage_dtype)
+        assert torch.equal(out.view(torch.uint8), ref_out.view(torch.uint8))
+        torch.testing.assert_close(absmax, ref_absmax, rtol=0, atol=0, equal_nan=True)
+
+    @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
+    @pytest.mark.parametrize("quant_type", ["fp4", "nf4"])
+    def test_quantize_4bit_cpu_matches_default_float64_code(self, dtype, quant_type, monkeypatch):
+        """With float64 as the default dtype the code table is float64; the CPU op must still match the default."""
+        from bitsandbytes.backends.default.ops import _get_4bit_quantize_bounds, _quantize_4bit_impl
+        import bitsandbytes.backends.utils
+
+        op = torch.ops.bitsandbytes.quantize_4bit.default
+        if not torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), "CPU"):
+            pytest.skip("No native CPU kernel (library not loaded or built without OpenMP)")
+
+        A = torch.randn(1024 * 64 + 7, dtype=dtype)
+        old_default = torch.get_default_dtype()
+        # Both code tables are cached in the dtype of the first call; build fresh ones under float64.
+        monkeypatch.setattr(bitsandbytes.backends.utils, "_code_4bit_cache", {})
+        _get_4bit_quantize_bounds.cache_clear()
+        try:
+            torch.set_default_dtype(torch.float64)
+            assert _get_4bit_quantize_bounds(quant_type, A.device)[0].dtype == torch.float64
+            out, absmax = op(A, 64, quant_type, torch.uint8)
+            ref_out, ref_absmax = _quantize_4bit_impl(A, 64, quant_type, torch.uint8)
+        finally:
+            torch.set_default_dtype(old_default)
+            _get_4bit_quantize_bounds.cache_clear()
+
+        assert torch.equal(out, ref_out)
+        torch.testing.assert_close(absmax, ref_absmax, rtol=0, atol=0)
+
     @pytest.mark.parametrize("device", get_available_devices())
     @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32], ids=id_formatter("dtype"))
     @pytest.mark.parametrize("storage_dtype", [torch.uint8, torch.bfloat16], ids=id_formatter("storage_dtype"))

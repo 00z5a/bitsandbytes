@@ -136,6 +136,19 @@ struct bf16_t {
 void quantize_cpu_bf16(float* code, bf16_t* A, float* absmax, unsigned char* out, long long blocksize, long long n);
 void quantize_cpu_fp16(float* code, fp16_t* A, float* absmax, unsigned char* out, long long blocksize, long long n);
 
+void quantize_4bit_cpu(
+    const float* bounds, const unsigned char* order, const float* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+);
+void quantize_4bit_cpu_bf16(
+    const float* bounds, const unsigned char* order, const bf16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+);
+void quantize_4bit_cpu_fp16(
+    const float* bounds, const unsigned char* order, const fp16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+);
+
 static inline bf16_t float_to_bf16(float x) {
     uint32_t bits;
     std::memcpy(&bits, &x, 4);

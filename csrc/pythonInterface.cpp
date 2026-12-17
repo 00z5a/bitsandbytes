@@ -794,6 +794,35 @@ void cquantize_blockwise_cpu_fp16(
     quantize_cpu_fp16(code, A, absmax, out, blocksize, n);
 }
 
+void cquantize_blockwise_cpu_4bit_fp32(
+    const float* bounds, const unsigned char* order, const float* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu(bounds, order, A, absmax, out, blocksize, n);
+}
+
+void cquantize_blockwise_cpu_4bit_bf16(
+    const float* bounds, const unsigned char* order, const bf16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu_bf16(bounds, order, A, absmax, out, blocksize, n);
+}
+
+void cquantize_blockwise_cpu_4bit_fp16(
+    const float* bounds, const unsigned char* order, const fp16_t* A, float* absmax, unsigned char* out,
+    long long blocksize, long long n
+) {
+    quantize_4bit_cpu_fp16(bounds, order, A, absmax, out, blocksize, n);
+}
+
+int has_openmp_cpu() {
+#if defined(_OPENMP)
+    return 1;
+#else
+    return 0;
+#endif
+}
+
 void cdequantize_blockwise_cpu_fp32(
     float* code, unsigned char* A, const float* absmax, float* out, long long blocksize, long long n
 ) {
