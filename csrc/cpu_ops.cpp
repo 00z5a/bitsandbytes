@@ -570,6 +570,86 @@ static inline uint16_t norm_to_lut_index(float val) {
     return static_cast<uint16_t>((val + 1.0f) * 0.5f * (kLUTSize - 1) + 0.5f);
 }
 
+// Quantizes one block with the codebook LUT and stores its absmax. quantize_cpu_impl and the fused 8-bit optimizer
+// both use it, so optimizer states are rounded exactly as quantize_blockwise rounds them.
+template <typename T>
+static inline void quantize_block_8bit(
+    const T* A, long long block_len, const unsigned char* lut, float* absmax_out, unsigned char* out
+) {
+    // Compute absmax for this block
+    float absmax_block = 0.0f;
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+    absmax_block = neon_absmax<T>(A, block_len);
+#else
+#pragma omp simd reduction(max : absmax_block)
+    for (long long i = 0; i < block_len; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = A[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(A[i].v);
+        else
+            val = fp16_to_float(A[i].v);
+        absmax_block = std::max(absmax_block, std::fabs(val));
+    }
+#endif
+
+    *absmax_out = absmax_block;
+
+    if (absmax_block == 0.0f) {
+        for (long long i = 0; i < block_len; ++i) {
+            out[i] = 0;
+        }
+        return;
+    }
+
+    const float inv_absmax = 1.0f / absmax_block;
+
+#if defined(_M_ARM64) || defined(__aarch64__)
+    long long i = 0;
+    float32x4_t vinv = vdupq_n_f32(inv_absmax);
+    for (; i + 4 <= block_len; i += 4) {
+        float32x4_t v;
+        if constexpr (std::is_same<T, float>::value)
+            v = vld1q_f32(reinterpret_cast<const float*>(A + i));
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            v = neon_bf16x4_to_f32(A + i);
+        else
+            v = neon_fp16x4_to_f32(A + i);
+        v = vmulq_f32(v, vinv);
+        uint16x4_t indices = neon_norm_to_lut_index_x4(v);
+        uint16_t idx_arr[4];
+        vst1_u16(idx_arr, indices);
+        out[i] = lut[idx_arr[0]];
+        out[i + 1] = lut[idx_arr[1]];
+        out[i + 2] = lut[idx_arr[2]];
+        out[i + 3] = lut[idx_arr[3]];
+    }
+    for (; i < block_len; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = A[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(A[i].v);
+        else
+            val = fp16_to_float(A[i].v);
+        out[i] = lut[norm_to_lut_index(val * inv_absmax)];
+    }
+#else
+    for (long long i = 0; i < block_len; ++i) {
+        float val;
+        if constexpr (std::is_same<T, float>::value)
+            val = A[i];
+        else if constexpr (std::is_same<T, bf16_t>::value)
+            val = bf16_to_float(A[i].v);
+        else
+            val = fp16_to_float(A[i].v);
+        out[i] = lut[norm_to_lut_index(val * inv_absmax)];
+    }
+#endif
+}
+
 template <typename T>
 void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* out, long long blocksize, long long n) {
     if (blocksize <= 0 || n <= 0)
@@ -583,83 +663,8 @@ void quantize_cpu_impl(float* code, const T* A, float* absmax, unsigned char* ou
     BNB_OMP_PARALLEL_FOR
     for (long long b = 0; b < num_blocks; ++b) {
         const long long block_start = b * blocksize;
-        const long long block_end = std::min(block_start + blocksize, n);
-        const long long block_len = block_end - block_start;
-
-        // Compute absmax for this block
-        float absmax_block = 0.0f;
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-        absmax_block = neon_absmax<T>(A + block_start, block_len);
-#else
-#pragma omp simd reduction(max : absmax_block)
-        for (long long i = block_start; i < block_end; ++i) {
-            float val;
-            if constexpr (std::is_same<T, float>::value)
-                val = A[i];
-            else if constexpr (std::is_same<T, bf16_t>::value)
-                val = bf16_to_float(A[i].v);
-            else
-                val = fp16_to_float(A[i].v);
-            absmax_block = std::max(absmax_block, std::fabs(val));
-        }
-#endif
-
-        absmax[b] = absmax_block;
-
-        if (absmax_block == 0.0f) {
-            for (long long i = block_start; i < block_end; ++i) {
-                out[i] = 0;
-            }
-            continue;
-        }
-
-        const float inv_absmax = 1.0f / absmax_block;
-
-#if defined(_M_ARM64) || defined(__aarch64__)
-        {
-            long long i = 0;
-            float32x4_t vinv = vdupq_n_f32(inv_absmax);
-            for (; i + 4 <= block_len; i += 4) {
-                float32x4_t v;
-                if constexpr (std::is_same<T, float>::value)
-                    v = vld1q_f32(reinterpret_cast<const float*>(A + block_start + i));
-                else if constexpr (std::is_same<T, bf16_t>::value)
-                    v = neon_bf16x4_to_f32(A + block_start + i);
-                else
-                    v = neon_fp16x4_to_f32(A + block_start + i);
-                v = vmulq_f32(v, vinv);
-                uint16x4_t indices = neon_norm_to_lut_index_x4(v);
-                uint16_t idx_arr[4];
-                vst1_u16(idx_arr, indices);
-                out[block_start + i] = lut[idx_arr[0]];
-                out[block_start + i + 1] = lut[idx_arr[1]];
-                out[block_start + i + 2] = lut[idx_arr[2]];
-                out[block_start + i + 3] = lut[idx_arr[3]];
-            }
-            for (; i < block_len; ++i) {
-                float val;
-                if constexpr (std::is_same<T, float>::value)
-                    val = A[block_start + i];
-                else if constexpr (std::is_same<T, bf16_t>::value)
-                    val = bf16_to_float(A[block_start + i].v);
-                else
-                    val = fp16_to_float(A[block_start + i].v);
-                out[block_start + i] = lut[norm_to_lut_index(val * inv_absmax)];
-            }
-        }
-#else
-        for (long long i = block_start; i < block_end; ++i) {
-            float val;
-            if constexpr (std::is_same<T, float>::value)
-                val = A[i];
-            else if constexpr (std::is_same<T, bf16_t>::value)
-                val = bf16_to_float(A[i].v);
-            else
-                val = fp16_to_float(A[i].v);
-            out[i] = lut[norm_to_lut_index(val * inv_absmax)];
-        }
-#endif
+        const long long block_len = std::min(blocksize, n - block_start);
+        quantize_block_8bit<T>(A + block_start, block_len, lut, absmax + b, out + block_start);
     }
 }
 
@@ -674,6 +679,94 @@ void quantize_cpu_bf16(float* code, bf16_t* A, float* absmax, unsigned char* out
 void quantize_cpu_fp16(float* code, fp16_t* A, float* absmax, unsigned char* out, long long blocksize, long long n) {
     quantize_cpu_impl<fp16_t>(code, A, absmax, out, blocksize, n);
 }
+
+template <typename T> static inline float elem_to_float(T v) {
+    if constexpr (std::is_same<T, float>::value)
+        return v;
+    else if constexpr (std::is_same<T, bf16_t>::value)
+        return bf16_to_float(v.v);
+    else
+        return fp16_to_float(v.v);
+}
+
+template <typename T> static inline T float_to_elem(float v) {
+    if constexpr (std::is_same<T, float>::value)
+        return v;
+    else if constexpr (std::is_same<T, bf16_t>::value)
+        return float_to_bf16(v);
+    else
+        return float_to_fp16(v);
+}
+
+// One step of blockwise 8-bit Adam. Each block of 256 is dequantized, updated and quantized again in place, instead of
+// making fp32 copies of both states and the parameter. The arithmetic follows the PyTorch implementation in
+// backends/cpu/ops.py; step_size is -lr / (1 - beta1^step), correction2 is sqrt(1 - beta2^step) and decay is
+// 1 - lr * weight_decay (1 when there is no weight decay).
+template <typename T>
+void optimizer_adam_8bit_blockwise_cpu_impl(
+    T* p, const T* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2, const float* qmap1,
+    const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2, float eps,
+    float step_size, float correction2, float decay, float gnorm_scale, long long n
+) {
+    constexpr long long kBlock = 256;
+    if (n <= 0)
+        return;
+    const unsigned char* lut1 = get_global_lut(qmap1);
+    const unsigned char* lut2 = get_global_lut(qmap2);
+    // Building lut2 can reuse the slot that held lut1. Looking lut1 up again then builds it in the next slot, which is
+    // not lut2's.
+    lut1 = get_global_lut(qmap1);
+    const long long num_blocks = (n + kBlock - 1) / kBlock;
+
+    BNB_OMP_PARALLEL_FOR
+    for (long long b = 0; b < num_blocks; ++b) {
+        const long long start = b * kBlock;
+        const long long len = std::min(kBlock, n - start);
+        const float scale1 = absmax1[b];
+        const float scale2 = absmax2[b];
+        float m[kBlock];
+        float v[kBlock];
+
+#pragma omp simd
+        for (long long i = 0; i < len; ++i) {
+            const float grad = elem_to_float<T>(g[start + i]) * gnorm_scale;
+            float mi = qmap1[state1[start + i]] * scale1;
+            float vi = qmap2[state2[start + i]] * scale2;
+            mi = mi * beta1;
+            mi = mi + one_minus_beta1 * grad;
+            vi = vi * beta2;
+            vi = vi + one_minus_beta2 * grad * grad;
+            const float denom = std::sqrt(vi) / correction2 + eps;
+            float pi = elem_to_float<T>(p[start + i]);
+            if (decay != 1.0f)
+                pi = pi * decay;
+            pi = pi + step_size * (mi / denom);
+            p[start + i] = float_to_elem<T>(pi);
+            m[i] = mi;
+            v[i] = vi;
+        }
+
+        quantize_block_8bit<float>(m, len, lut1, absmax1 + b, state1 + start);
+        quantize_block_8bit<float>(v, len, lut2, absmax2 + b, state2 + start);
+    }
+}
+
+#define BNB_ADAM_8BIT_CPU(fname, T)                                                                                    \
+    void fname(                                                                                                        \
+        T* p, const T* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,                \
+        const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1,                       \
+        float one_minus_beta2, float eps, float step_size, float correction2, float decay, float gnorm_scale,          \
+        long long n                                                                                                    \
+    ) {                                                                                                                \
+        optimizer_adam_8bit_blockwise_cpu_impl<T>(                                                                     \
+            p, g, state1, state2, absmax1, absmax2, qmap1, qmap2, beta1, beta2, one_minus_beta1, one_minus_beta2, eps, \
+            step_size, correction2, decay, gnorm_scale, n                                                              \
+        );                                                                                                             \
+    }
+
+BNB_ADAM_8BIT_CPU(optimizer_adam_8bit_blockwise_cpu_fp32, float)
+BNB_ADAM_8BIT_CPU(optimizer_adam_8bit_blockwise_cpu_bf16, bf16_t)
+BNB_ADAM_8BIT_CPU(optimizer_adam_8bit_blockwise_cpu_fp16, fp16_t)
 
 // The 4-bit kernel must give the same bytes as the PyTorch default kernel: keep IEEE division and NaN comparisons
 // even though MSVC builds use /fp:fast.

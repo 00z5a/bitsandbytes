@@ -886,3 +886,77 @@ def test_adagrad8bit_rejects_non_8_optim_bits():
         bnb.optim.Adagrad8bit(p, optim_bits=32)
     # default (optim_bits=8) still constructs
     bnb.optim.Adagrad8bit(p)
+
+
+@pytest.mark.parametrize("gtype", [torch.float32, torch.float16, torch.bfloat16], ids=describe_dtype)
+@pytest.mark.parametrize("weight_decay", [0.0, 0.01], ids=id_formatter("weight_decay"))
+def test_adam8bit_blockwise_cpu_fused_matches_unfused(gtype, weight_decay, monkeypatch):
+    import bitsandbytes.backends.cpu.ops as cpu_ops
+
+    fused_fn = cpu_ops._adam_8bit_blockwise_fns.get(gtype)
+    if fused_fn is None:
+        pytest.skip("No fused CPU kernel (library not loaded or built without OpenMP)")
+
+    calls = []
+
+    def counting_fn(*args):
+        calls.append(1)
+        return fused_fn(*args)
+
+    def run(fused):
+        monkeypatch.setattr(cpu_ops, "_adam_8bit_blockwise_fns", {gtype: counting_fn} if fused else {})
+        gen = torch.Generator().manual_seed(0)
+        # 64 full blocks of 256 and a partial last block.
+        p = torch.nn.Parameter((torch.randn(64 * 256 + 7, generator=gen) * 0.1).to(gtype))
+        opt = bnb.optim.Adam8bit([p], lr=1e-3, weight_decay=weight_decay)
+        for i in range(5):
+            p.grad = (torch.randn(p.shape, generator=gen) * 10.0**-i).to(gtype)
+            opt.step()
+        return p.detach(), opt.state[p]
+
+    p_fused, state_fused = run(fused=True)
+    assert len(calls) == 5
+    p_ref, state_ref = run(fused=False)
+
+    torch.testing.assert_close(p_fused, p_ref)
+    for key in ("absmax1", "absmax2"):
+        torch.testing.assert_close(state_fused[key], state_ref[key], rtol=1e-5, atol=0)
+    for key in ("state1", "state2"):
+        assert (state_fused[key] != state_ref[key]).float().mean() < 1e-3
+
+
+def test_adam8bit_blockwise_cpu_fused_codebook_cache(monkeypatch):
+    """The two state codebooks must not share a slot of the CPU quantization LUT cache."""
+    import bitsandbytes.backends.cpu.ops as cpu_ops
+
+    fused_fn = cpu_ops._adam_8bit_blockwise_fns.get(torch.float32)
+    if fused_fn is None:
+        pytest.skip("No fused CPU kernel (library not loaded or built without OpenMP)")
+
+    # Codebooks no other test uses, so each one misses the 4-slot cache the first time it is seen.
+    qmap1 = F.create_dynamic_map(signed=True) * (1 - 2**-10)
+    qmap2 = F.create_dynamic_map(signed=False) * (1 - 2**-10)
+    others = [F.create_dynamic_map(signed=True) * (1 - k * 2**-9) for k in (1, 2, 3)]
+    x = torch.randn(256)
+    # qmap1 ends up in the slot that is replaced next, and qmap2 is not cached.
+    for code in (qmap1, *others):
+        torch.ops.bitsandbytes.quantize_blockwise(x, code, 256)
+
+    def step(fused):
+        monkeypatch.setattr(cpu_ops, "_adam_8bit_blockwise_fns", {torch.float32: fused_fn} if fused else {})
+        gen = torch.Generator().manual_seed(0)
+        n = 16 * 256
+        p = torch.randn(n, generator=gen) * 0.1
+        g = torch.randn(n, generator=gen) * 0.01
+        state1, state2 = torch.zeros(n, dtype=torch.uint8), torch.zeros(n, dtype=torch.uint8)
+        absmax1, absmax2 = torch.zeros(n // 256), torch.zeros(n // 256)
+        torch.ops.bitsandbytes.optimizer_update_8bit_blockwise(
+            "adam", g, p, state1, state2, 0.9, 0.999, 0.0, 0.0, 1e-8, 1, 1e-3,
+            qmap1, qmap2, absmax1, absmax2, 0.0, 1.0, False,
+        )  # fmt: skip
+        return state1, state2
+
+    fused_states = step(fused=True)
+    ref_states = step(fused=False)
+    for fused_state, ref_state in zip(fused_states, ref_states):
+        assert torch.equal(fused_state, ref_state)

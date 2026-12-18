@@ -149,6 +149,22 @@ void quantize_4bit_cpu_fp16(
     long long blocksize, long long n
 );
 
+void optimizer_adam_8bit_blockwise_cpu_fp32(
+    float* p, const float* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+);
+void optimizer_adam_8bit_blockwise_cpu_bf16(
+    bf16_t* p, const bf16_t* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+);
+void optimizer_adam_8bit_blockwise_cpu_fp16(
+    fp16_t* p, const fp16_t* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+);
+
 static inline bf16_t float_to_bf16(float x) {
     uint32_t bits;
     std::memcpy(&bits, &x, 4);

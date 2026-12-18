@@ -14,6 +14,9 @@ from ...cextension import ErrorHandlerMockBNBNativeLibrary, lib
 
 logger = logging.getLogger(__name__)
 
+# Fused blockwise 8-bit Adam kernels by parameter dtype. Filled in below when the native library has OpenMP.
+_adam_8bit_blockwise_fns = {}
+
 _has_avx512 = torch.backends.cpu.get_cpu_capability() == "AVX512"
 
 # Without AVX-512 (including aarch64), torch._int_mm uses a scalar fallback
@@ -138,6 +141,13 @@ if not isinstance(lib, ErrorHandlerMockBNBNativeLibrary):
     _has_openmp = _has_openmp_fn is not None and bool(_has_openmp_fn())
 
     if _has_openmp:
+        _adam_8bit_blockwise_fns.update(
+            {
+                torch.float32: lib.cadam_8bit_blockwise_cpu_fp32,
+                torch.bfloat16: lib.cadam_8bit_blockwise_cpu_bf16,
+                torch.float16: lib.cadam_8bit_blockwise_cpu_fp16,
+            }
+        )
 
         @register_kernel("bitsandbytes::quantize_4bit", "cpu")
         def _(
@@ -547,6 +557,41 @@ def _optimizer_update_8bit_blockwise_cpu(
         raise NotImplementedError("skip_zeros is not supported yet")
 
     blocksize = 256
+
+    adam_fn = _adam_8bit_blockwise_fns.get(p.dtype) if optimizer_name == "adam" else None
+    if (
+        adam_fn is not None
+        and g.dtype == p.dtype
+        and state2 is not None
+        and all(t.is_contiguous() for t in (p, g, state1, state2, absmax1, absmax2, qmap1, qmap2))
+        and qmap1.dtype == qmap2.dtype == absmax1.dtype == absmax2.dtype == torch.float32
+        and qmap1.numel() == qmap2.numel() == 256
+        and state1.dtype == state2.dtype == torch.uint8
+        and g.numel() == state1.numel() == state2.numel() == p.numel()
+        and absmax1.numel() == absmax2.numel() == -(p.numel() // -blocksize)
+    ):
+        # Same update as the "adam" branch below, done block by block without fp32 copies of the states.
+        adam_fn(
+            get_ptr(p),
+            get_ptr(g),
+            get_ptr(state1),
+            get_ptr(state2),
+            get_ptr(absmax1),
+            get_ptr(absmax2),
+            get_ptr(qmap1),
+            get_ptr(qmap2),
+            ct.c_float(beta1),
+            ct.c_float(beta2),
+            ct.c_float(1.0 - beta1),
+            ct.c_float(1.0 - beta2),
+            ct.c_float(eps),
+            ct.c_float(-lr / (1.0 - beta1**step)),
+            ct.c_float(math.sqrt(1.0 - beta2**step)),
+            ct.c_float(1.0 - lr * weight_decay if weight_decay > 0.0 else 1.0),
+            ct.c_float(gnorm_scale),
+            ct.c_longlong(p.numel()),
+        )
+        return
 
     # Dequantize states
     if optimizer_name == "ademamix" and absmax1.ndim == 2:

@@ -815,6 +815,39 @@ void cquantize_blockwise_cpu_4bit_fp16(
     quantize_4bit_cpu_fp16(bounds, order, A, absmax, out, blocksize, n);
 }
 
+void cadam_8bit_blockwise_cpu_fp32(
+    float* p, const float* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+) {
+    optimizer_adam_8bit_blockwise_cpu_fp32(
+        p, g, state1, state2, absmax1, absmax2, qmap1, qmap2, beta1, beta2, one_minus_beta1, one_minus_beta2, eps,
+        step_size, correction2, decay, gnorm_scale, n
+    );
+}
+
+void cadam_8bit_blockwise_cpu_bf16(
+    bf16_t* p, const bf16_t* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+) {
+    optimizer_adam_8bit_blockwise_cpu_bf16(
+        p, g, state1, state2, absmax1, absmax2, qmap1, qmap2, beta1, beta2, one_minus_beta1, one_minus_beta2, eps,
+        step_size, correction2, decay, gnorm_scale, n
+    );
+}
+
+void cadam_8bit_blockwise_cpu_fp16(
+    fp16_t* p, const fp16_t* g, unsigned char* state1, unsigned char* state2, float* absmax1, float* absmax2,
+    const float* qmap1, const float* qmap2, float beta1, float beta2, float one_minus_beta1, float one_minus_beta2,
+    float eps, float step_size, float correction2, float decay, float gnorm_scale, long long n
+) {
+    optimizer_adam_8bit_blockwise_cpu_fp16(
+        p, g, state1, state2, absmax1, absmax2, qmap1, qmap2, beta1, beta2, one_minus_beta1, one_minus_beta2, eps,
+        step_size, correction2, decay, gnorm_scale, n
+    );
+}
+
 int has_openmp_cpu() {
 #if defined(_OPENMP)
     return 1;
