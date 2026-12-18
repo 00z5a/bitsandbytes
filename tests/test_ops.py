@@ -232,14 +232,19 @@ class Test4bitBlockwiseQuantOps:
         if not torch._C._dispatch_has_kernel_for_dispatch_key(op.name(), "CPU"):
             pytest.skip("No native CPU kernel (library not loaded or built without OpenMP)")
 
-        A = torch.randn(1024 * 64 + 7, dtype=dtype)
         old_default = torch.get_default_dtype()
         # Both code tables are cached in the dtype of the first call; build fresh ones under float64.
         monkeypatch.setattr(bitsandbytes.backends.utils, "_code_4bit_cache", {})
         _get_4bit_quantize_bounds.cache_clear()
         try:
             torch.set_default_dtype(torch.float64)
-            assert _get_4bit_quantize_bounds(quant_type, A.device)[0].dtype == torch.float64
+            bounds = _get_4bit_quantize_bounds(quant_type, torch.device("cpu"))[0]
+            assert bounds.dtype == torch.float64
+            # Values next to each float64 bound, in a block whose absmax is 1, land on the other side of the bound
+            # when it is rounded to float32.
+            near = torch.cat([bounds.float(), torch.nextafter(bounds.float(), bounds.float().sign() * 2)])
+            block = torch.cat([torch.ones(1), near, torch.zeros(64 - 1 - near.numel())])
+            A = torch.cat([block.repeat(16), torch.randn(1024 * 64 + 7, dtype=torch.float32)]).to(dtype)
             out, absmax = op(A, 64, quant_type, torch.uint8)
             ref_out, ref_absmax = _quantize_4bit_impl(A, 64, quant_type, torch.uint8)
         finally:
